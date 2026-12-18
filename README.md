@@ -186,4 +186,6 @@ This mode requires setting `MSGRAPH_USER_ID` to the user id of your selected mai
 
 ## Notes
 
-The *Microsoft Graph Backend for Django* sends email not in the Microsoft Graph-typical JSON, but in the MIME format. This is due to how `django.core.mail.message.EmailMessage` internally works. Its `message()` method returns the email in MIME format. Rather than writing a custom converter from MIME to JSON, that could introduce additional bugs, the format is left unchanged. The Microsoft's own [Graph SDK for Python](https://github.com/microsoftgraph/msgraph-sdk-python) does not support sending emails in MIME format.
+The *Microsoft Graph Backend for Django* converts Django email messages to the Microsoft Graph JSON format before sending. It includes the configured sender in the Graph message, supports HTML alternatives, and sends Django attachments as Graph file attachments. The actual sender and delivery depend on the mailbox configuration and Microsoft Graph.
+
+The JSON conversion sends one body (the HTML alternative if present, otherwise the message body). It does not preserve custom email headers, other alternative content types, or inline attachment metadata such as content IDs.

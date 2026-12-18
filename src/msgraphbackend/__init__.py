@@ -9,23 +9,33 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from email.message import Message
+from email.policy import default
+from email.utils import parseaddr
 from typing import TYPE_CHECKING
 
-from django import VERSION as DJANGO_VERSION
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.core.mail.backends.base import BaseEmailBackend
+from django.core.mail.message import EmailMessage
 from django.utils.module_loading import import_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from django.core.mail.message import EmailMessage
-
-
 logger = logging.getLogger(__name__)
 
 CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+
+def _addr(value: str) -> dict[str, dict[str, str]]:
+    name, address = parseaddr(value)
+    return {
+        "emailAddress": {
+            "address": address,
+            **({"name": name} if name else {}),
+        }
+    }
 
 
 @dataclass(frozen=True)
@@ -194,20 +204,13 @@ class MSGraphBackend(BaseEmailBackend):
         # open() is called by send_messages() and sets self._token on success.
         # Assert documents that runtime invariant and narrows Optional for type checkers.
         assert self._token is not None
-        user_id = self.user_id or self._get_user(email_message.from_email)
+        user_id = self.user_id or self._get_user(parseaddr(email_message.from_email)[1])
         if user_id is None:
             return False
         url = f"https://graph.microsoft.com/v1.0/users/{user_id}/sendMail"
-        if DJANGO_VERSION >= (6, 0):
-            from email.policy import SMTPUTF8
-
-            message = base64.b64encode(
-                email_message.message(policy=SMTPUTF8).as_bytes()  # pyrefly: ignore
-            )
-        else:
-            message = base64.b64encode(email_message.message().as_bytes())
+        message = self._to_graph_json(email_message)
         headers = {
-            "Content-Type": "text/plain",
+            "Content-Type": "application/json",
             "Authorization": self._token.authorization_value,
         }
         request = urllib.request.Request(url, data=message, headers=headers)
@@ -228,6 +231,74 @@ class MSGraphBackend(BaseEmailBackend):
             else:
                 raise
         return True
+
+    def _to_graph_json(self, msg: EmailMessage) -> bytes:
+        body, content_type = (
+            msg.body,
+            "HTML" if msg.content_subtype == "html" else "Text",
+        )
+        for content, mimetype in getattr(msg, "alternatives", []):
+            if mimetype == "text/html":
+                body, content_type = content, "HTML"
+        payload = {
+            "message": {
+                "subject": msg.subject,
+                "body": {"contentType": content_type, "content": body},
+                "from": _addr(msg.from_email),
+                "toRecipients": [_addr(address) for address in msg.to],
+                "ccRecipients": [_addr(address) for address in msg.cc],
+                "bccRecipients": [_addr(address) for address in msg.bcc],
+                "replyTo": [_addr(address) for address in msg.reply_to],
+                "attachments": [
+                    self._to_graph_attachment(attachment)
+                    for attachment in msg.attachments
+                ],
+            },
+            "saveToSentItems": True,
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    @staticmethod
+    def _to_graph_attachment(
+        attachment: tuple[str | None, str | bytes | EmailMessage | Message, str | None]
+        | Message,
+    ) -> dict[str, str]:
+        if isinstance(attachment, tuple):
+            filename, content, content_type = attachment
+            if isinstance(content, EmailMessage):
+                content = content.message().as_bytes()
+            elif isinstance(content, Message):
+                content = content.as_bytes()
+            elif isinstance(content, str):
+                content = content.encode("utf-8")
+        else:
+            filename = attachment.get_filename()
+            content_type = attachment.get_content_type()
+            content = attachment.get_payload(decode=True)
+            if content is None:
+                payload = attachment.get_payload()
+                if isinstance(payload, list) and content_type == "message/rfc822":
+                    if len(payload) != 1:
+                        raise ValueError(
+                            "A message/rfc822 attachment must contain one message."
+                        )
+                    content = payload[0].as_bytes()
+                elif isinstance(payload, list):
+                    serialized = attachment.as_bytes(policy=default)
+                    content_type = attachment.get("Content-Type", content_type)
+                    content = serialized.split(b"\n\n", 1)[1]
+                elif isinstance(payload, str):
+                    content = payload.encode(
+                        attachment.get_content_charset() or "utf-8"
+                    )
+                else:
+                    raise ValueError("The attachment has no serializable content.")
+        return {
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": filename or "attachment",
+            "contentType": content_type or "application/octet-stream",
+            "contentBytes": base64.b64encode(content).decode("ascii"),
+        }
 
     def _get_user(self, from_address: str) -> str | None:
         """Gets the user id who is assigned the from_address and returns the user id."""
